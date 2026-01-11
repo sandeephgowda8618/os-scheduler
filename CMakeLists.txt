@@ -1,0 +1,1 @@
+cmake_minimum_required(VERSION 3.10)project(os_scheduler)set(CMAKE_CXX_STANDARD 17)add_executable(scheduler    src/main.cpp    src/scheduler.cpp)# For tests (future phases)enable_testing()add_executable(test_queue tests/test_queue.cpp)add_test(NAME test_queue COMMAND test_queue)

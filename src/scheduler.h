@@ -1,0 +1,1 @@
+#pragma once#include <queue>#include "job.h"struct ComparePriority {    bool operator()(const Job& a, const Job& b) const {        // Lower value = higher priority        return a.priority > b.priority;    }};class Scheduler {public:    void submit(const Job& j);    Job get_next();private:    std::priority_queue<Job, std::vector<Job>, ComparePriority> ready;};

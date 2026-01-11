@@ -1,0 +1,1 @@
+#include "scheduler.h"#include <iostream>int main() {    Scheduler s;    s.submit({1, 5, 10});    s.submit({2, 1, 20});    auto j = s.get_next();    std::cout << "Running job: PID=" << j.pid << ", Priority=" << j.priority << ", Burst=" << j.burst << std::endl;    return 0;}

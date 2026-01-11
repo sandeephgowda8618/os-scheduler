@@ -1,0 +1,1 @@
+#include "scheduler.h"#include <stdexcept>void Scheduler::submit(const Job& j) {    ready.push(j);}Job Scheduler::get_next() {    if (ready.empty()) throw std::runtime_error("No jobs in queue");    Job j = ready.top();    ready.pop();    return j;}

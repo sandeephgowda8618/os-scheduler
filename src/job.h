@@ -1,0 +1,1 @@
+#pragma oncestruct Job {    int pid;    int priority;    int burst;    // For future phases:    // int remaining;    // long arrival_time, start_time, finish_time;};
