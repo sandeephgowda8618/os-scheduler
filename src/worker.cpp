@@ -1,0 +1,1 @@
+// Placeholder for worker thread logic (future phases)
