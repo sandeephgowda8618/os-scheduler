@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scheduler timeline</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --other: #8a8a8a;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
+  --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --other: #7a7a7a;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 28px 16px 48px; }
+h1 { font-size: 24px; line-height: 1.25; margin: 0 0 4px; }
+p { margin: 0; color: var(--ink-2); max-width: 75ch; }
+a { color: inherit; }
+button, select, input { font: inherit; color: inherit; }
+button, select, .file { background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 6px 12px; min-height: 36px; }
+button, .file { cursor: pointer; }
+#play { background: var(--ink); color: var(--page); border-color: var(--ink); min-width: 80px; }
+:focus-visible, .file:focus-within { outline: 2px solid var(--s1); outline-offset: 2px; }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 20px 0 8px; }
+#time { flex: 1 1 200px; min-width: 120px; accent-color: var(--ink); }
+#clock { font-variant-numeric: tabular-nums; min-width: 9ch; text-align: right; }
+.file input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+#error { color: var(--ink); font-weight: 600; }
+.panel { background: var(--surface); border: 1px solid var(--grid); border-radius: 10px; padding: 16px; margin-top: 16px; }
+.head { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; }
+.metric { color: var(--ink-2); font-size: 13px; line-height: 1.3; }
+.metric b { display: block; color: var(--ink); font-size: 18px; font-weight: 600; }
+.chart { margin-top: 12px; }
+svg { display: block; width: 100%; }
+svg text { font-size: 12px; fill: var(--ink-2); }
+svg text.on-bar { fill: #fff; font-weight: 600; pointer-events: none; }
+svg text.on-bar.dark { fill: #0b0b0b; }
+.jobs { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; font-size: 13px; }
+.jobs span { color: var(--ink-2); }
+.jobs i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
+.jobs b { color: var(--ink); font-weight: 600; }
+.jobs div { min-width: 104px; }
+details { margin-top: 12px; font-size: 13px; }
+summary { cursor: pointer; color: var(--ink-2); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 14px 4px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--ink-2); font-weight: 500; }
+th:last-child, td:last-child { text-align: left; }
+#tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--page); border-radius: 6px; padding: 6px 10px; font-size: 13px; max-width: 320px; }
+code { white-space: nowrap; }
+footer { margin-top: 20px; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Same jobs, different schedulers</h1>
+  <p id="description"></p>
+  <div class="controls">
+    <select id="workload" aria-label="Workload"></select>
+    <button id="play">Play</button>
+    <select id="speed" aria-label="Playback speed">
+      <option value="0.05">1/20 speed</option>
+      <option value="0.1" selected>1/10 speed</option>
+      <option value="0.25">1/4 speed</option>
+      <option value="1">Real time</option>
+    </select>
+    <input id="time" type="range" min="0" step="any" aria-label="Time">
+    <span id="clock"></span>
+    <label class="file">Open a trace<input id="file" type="file" accept=".json,application/json"></label>
+  </div>
+  <p id="error" role="alert"></p>
+  <div id="panels"></div>
+  <footer>
+    <p>Recorded from real runs of the <a href="https://github.com/sandeephgowda8618/os-scheduler">C++ scheduler</a>.
+    To view your own, save the output of <code>scheduler --json</code> and open it here.</p>
+  </footer>
+</main>
+<div id="tip" hidden></div>
+<script src="traces.js"></script>
+<script>
+"use strict";
+const POLICIES = { fcfs: "First come, first served", rr: "Round robin", priority: "Priority with aging", fair: "Fair (CFS-style)" };
+const QUEUES = { shared: "shared queue", percore: "per-core queues" };
+const LEFT = 92, RIGHT = 12, ROW = 34, BAR = 24, IO_LINE = 7;
+
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+const svg = (tag, attributes = {}, text) => {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+const ms = value => `${Math.round(value)} ms`;
+
+const workloads = [...window.WORKLOADS];
+const panels = [];
+let workload, now = 0, end = 1, playing = false, lastFrame = 0;
+
+const runName = run => {
+  const policy = run.policy === "priority" && run.aging === 0 ? "Priority, no aging" : POLICIES[run.policy] ?? run.policy;
+  return `${policy}, ${QUEUES[run.queues] ?? run.queues}`;
+};
+const runKey = run => `${run.policy}-${run.queues}`;
+const color = (run, pid) => {
+  const index = run.jobs.findIndex(job => job.pid === pid);
+  return index >= 0 && index < 8 ? `var(--s${index + 1})` : "var(--other)";
+};
+
+// Back-to-back slices of one job on one core read as a single run.
+function mergeSlices(run) {
+  const last = new Map(), merged = [];
+  for (const [worker, pid, start, stop] of run.slices) {
+    const previous = last.get(worker);
+    if (previous && previous.pid === pid && start - previous.end < 0.5) { previous.end = stop; continue; }
+    const slice = { worker, pid, start, end: stop };
+    last.set(worker, slice);
+    merged.push(slice);
+  }
+  return merged;
+}
+
+function stateOf(run, job, t) {
+  if (t < job.submit) return "Not arrived";
+  if (t >= job.finish) return "Done";
+  const slice = run.slices.find(([, pid, start, stop]) => pid === job.pid && start <= t && t < stop);
+  if (slice) return `On core ${slice[0]}`;
+  if (run.io.some(([pid, start, stop]) => pid === job.pid && start <= t && t < stop)) return "Blocked on I/O";
+  return "Waiting";
+}
+
+function tickStep(span, width) {
+  const rough = span / Math.max(2, width / 90), power = 10 ** Math.floor(Math.log10(rough));
+  return [1, 2, 5, 10].map(m => m * power).find(step => step >= rough);
+}
+
+class Panel {
+  constructor(index) {
+    this.id = `clip${index}`;
+    this.select = el("select", { ariaLabel: `Scheduler ${index + 1}` });
+    this.select.onchange = () => { this.run = workload.runs[this.select.value]; refresh(); };
+    this.metrics = el("div", { className: "head", style: "flex:1 1 300px" });
+    this.chart = el("div", { className: "chart" });
+    this.jobs = el("div", { className: "jobs" });
+    this.table = el("table");
+    this.root = el("section", { className: "panel" },
+      el("div", { className: "head" }, this.select, this.metrics), this.chart, this.jobs,
+      el("details", {}, el("summary", { textContent: "Per-job results" }), el("div", { className: "scroll" }, this.table)));
+    $("panels").append(this.root);
+  }
+
+  setRuns(key, fallback) {
+    this.select.replaceChildren(...workload.runs.map((run, i) => el("option", { value: i, textContent: runName(run) })));
+    let index = workload.runs.findIndex(run => runKey(run) === key);
+    if (index < 0) index = Math.min(fallback, workload.runs.length - 1);
+    this.select.value = index;
+    this.run = workload.runs[index];
+  }
+
+  render() {
+    const { run } = this, m = run.metrics;
+    const metric = (label, value) => el("div", { className: "metric" }, el("b", { textContent: value }), label);
+    this.metrics.replaceChildren(
+      metric("Avg response", ms(m.response)), metric("Avg waiting", ms(m.waiting)),
+      metric("Avg turnaround", ms(m.turnaround)), metric("All done after", ms(m.makespan)));
+    if (run.queues === "percore") this.metrics.append(metric("Jobs stolen", m.steals));
+
+    const width = Math.max(320, this.chart.clientWidth), plot = width - LEFT - RIGHT;
+    this.x = t => LEFT + t / end * plot;
+    const ioPids = run.jobs.map(job => job.pid).filter(pid => run.io.some(wait => wait[0] === pid));
+    const ioTop = run.workers * ROW + 6, ioHeight = ioPids.length ? ioPids.length * IO_LINE + 12 : 0;
+    const bottom = run.workers * ROW + ioHeight + 4;
+    const root = svg("svg", { viewBox: `0 0 ${width} ${bottom + 22}`, height: bottom + 22, role: "img",
+      "aria-label": `Timeline of ${runName(run)}. Values are in the per-job results table.` });
+
+    const step = tickStep(end, plot);
+    for (let t = 0; t <= end; t += step) {
+      root.append(svg("line", { x1: this.x(t), x2: this.x(t), y1: 0, y2: bottom, stroke: "var(--grid)" }));
+      root.append(svg("text", { x: this.x(t), y: bottom + 16, "text-anchor": t ? "middle" : "start" }, t ? Math.round(t) : "0 ms"));
+    }
+    for (let core = 0; core < run.workers; core++) {
+      root.append(svg("text", { x: 0, y: core * ROW + ROW / 2 + 4 }, `Core ${core}`));
+    }
+    if (ioPids.length) root.append(svg("text", { x: 0, y: ioTop + ioHeight / 2 + 1 }, "Waiting on I/O"));
+
+    // Everything after the playhead is clipped away.
+    this.clip = svg("rect", { x: 0, y: 0, height: bottom });
+    const clipPath = svg("clipPath", { id: this.id });
+    clipPath.append(this.clip);
+    const marks = svg("g", { "clip-path": `url(#${this.id})` });
+    for (const slice of mergeSlices(run)) {
+      const x = this.x(slice.start), full = this.x(slice.end) - x, w = Math.max(1, full - (full > 5 ? 2 : 0.5));
+      const y = slice.worker * ROW + (ROW - BAR) / 2, fill = color(run, slice.pid);
+      const bar = svg("rect", { x, y, width: w, height: BAR, rx: Math.min(4, w / 3), fill });
+      hover(bar, `P${slice.pid} on core ${slice.worker}: ${slice.start.toFixed(1)} to ${slice.end.toFixed(1)} ms`);
+      marks.append(bar);
+      const label = `P${slice.pid}`;
+      if (w >= label.length * 8 + 6) {
+        marks.append(svg("text", { x: x + w / 2, y: y + BAR / 2 + 4, "text-anchor": "middle",
+          class: `on-bar${fill === "var(--s4)" ? " dark" : ""}` }, label));
+      }
+    }
+    for (const [pid, start, stop] of run.io) {
+      const line = svg("rect", { x: this.x(start), y: ioTop + 4 + ioPids.indexOf(pid) * IO_LINE,
+        width: Math.max(1, this.x(stop) - this.x(start)), height: 4, rx: 2, fill: color(run, pid) });
+      hover(line, `P${pid} waiting on I/O: ${start.toFixed(1)} to ${stop.toFixed(1)} ms`);
+      marks.append(line);
+    }
+    this.playhead = svg("line", { y1: 0, y2: bottom, stroke: "var(--ink)", "stroke-width": 1.5 });
+    root.append(clipPath, marks, this.playhead);
+    this.chart.replaceChildren(root);
+
+    this.states = run.jobs.map(job => {
+      const state = el("span"), swatch = el("i");
+      swatch.style.background = color(run, job.pid);
+      return { job, state, node: el("div", { title: job.command }, swatch, el("b", { textContent: `P${job.pid} ` }), el("br"), state) };
+    });
+    this.jobs.replaceChildren(...this.states.map(entry => entry.node));
+
+    const headers = ["Job", "Priority", "CPU needed", "Response", "Waiting", "Blocked", "Turnaround", "Command"];
+    const withCommands = run.jobs.some(job => job.command);
+    const row = (tag, cells) => el("tr", {}, ...cells.slice(0, withCommands ? 8 : 7).map(textContent => el(tag, { textContent })));
+    this.table.replaceChildren(row("th", headers), ...run.jobs.map(job => row("td", [
+      `P${job.pid}`, job.priority, job.burst === null ? "unknown" : ms(job.burst), ms(job.response),
+      ms(job.waiting), ms(job.blocked), ms(job.turnaround), job.command])));
+    this.tick();
+  }
+
+  tick() {
+    const x = this.x(now), done = now >= end;
+    this.clip.setAttribute("width", done ? 1e5 : x);
+    this.playhead.setAttribute("x1", x);
+    this.playhead.setAttribute("x2", x);
+    this.playhead.style.display = done ? "none" : "";
+    for (const { job, state } of this.states) {
+      const text = done ? `Done at ${ms(job.finish)}` : stateOf(this.run, job, now);
+      if (state.textContent !== text) state.textContent = text;
+    }
+  }
+}
+
+function hover(node, text) {
+  const tip = $("tip");
+  node.onpointermove = event => {
+    tip.textContent = text;
+    tip.hidden = false;
+    tip.style.left = `${Math.min(event.clientX + 12, innerWidth - tip.offsetWidth - 8)}px`;
+    tip.style.top = `${event.clientY + 16}px`;
+  };
+  node.onpointerleave = () => { tip.hidden = true; };
+}
+
+function setTime(t) {
+  now = Math.min(Math.max(t, 0), end);
+  $("time").value = now;
+  $("clock").textContent = ms(now);
+  for (const panel of panels) panel.tick();
+}
+
+// Both panels share one time axis, so their lengths can be compared.
+function refresh() {
+  const wasDone = now >= end;
+  end = Math.max(1, ...panels.flatMap(panel => panel.run.jobs.map(job => job.finish)));
+  $("time").max = end;
+  if (wasDone) now = end;
+  for (const panel of panels) panel.render();
+  setTime(now);
+}
+
+function setPlaying(value) {
+  playing = value;
+  $("play").textContent = value ? "Pause" : "Play";
+  if (!value) return;
+  if (now >= end) setTime(0);
+  lastFrame = performance.now();
+  requestAnimationFrame(frame);
+}
+
+function frame(time) {
+  if (!playing) return;
+  setTime(now + Math.max(0, time - lastFrame) * Number($("speed").value));
+  lastFrame = time;
+  if (now >= end) setPlaying(false);
+  else requestAnimationFrame(frame);
+}
+
+function setWorkload(next, top = "fcfs-shared", bottom = "fair-shared") {
+  setPlaying(false);
+  workload = next;
+  $("workload").value = workloads.indexOf(next);
+  $("description").textContent = next.description;
+  panels[0].setRuns(top, 0);
+  panels[1].setRuns(bottom, next.runs.length - 1);
+  panels[1].root.hidden = next.runs.length < 2;
+  now = end;
+  refresh();
+}
+
+function listWorkloads() {
+  $("workload").replaceChildren(...workloads.map((w, i) => el("option", { value: i, textContent: w.name })));
+}
+
+function checkTrace(run) {
+  const lists = [run?.jobs, run?.slices, run?.io];
+  if (!lists.every(Array.isArray) || !run.jobs.length || !run.metrics || !Number.isInteger(run.workers)) {
+    throw new Error("it is not the output of scheduler --json");
+  }
+}
+
+$("workload").onchange = event => {
+  const key = panel => runKey(panel.run);
+  setWorkload(workloads[event.target.value], key(panels[0]), key(panels[1]));
+};
+$("play").onclick = () => setPlaying(!playing);
+$("time").oninput = event => { setPlaying(false); setTime(Number(event.target.value)); };
+$("file").onchange = async event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  $("error").textContent = "";
+  try {
+    const run = JSON.parse(await file.text());
+    checkTrace(run);
+    workloads.push({ name: file.name, description: `Your trace, ${file.name}.`, runs: [run] });
+    listWorkloads();
+    setWorkload(workloads.at(-1));
+  } catch (error) {
+    $("error").textContent = `Could not open ${file.name}: ${error.message}.`;
+  }
+};
+let resizeTimer;
+addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(refresh, 100); });
+
+// Link to a view with #workload=uneven&top=fair-shared&bottom=fair-percore&t=120
+const link = new URLSearchParams(location.hash.slice(1));
+panels.push(new Panel(0), new Panel(1));
+listWorkloads();
+setWorkload(workloads.find(w => w.id === link.get("workload")) ?? workloads[0], link.get("top") ?? undefined, link.get("bottom") ?? undefined);
+if (link.has("t")) setTime(Number(link.get("t")) || 0);
+</script>
+</body>
+</html>
