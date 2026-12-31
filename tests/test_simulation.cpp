@@ -30,7 +30,7 @@ bool any_overlap(const std::vector<Slice>& slices) {
 }
 
 TEST(Simulation, EveryJobRunsToCompletionExactlyOnce) {
-    for (Policy policy : {Policy::Fcfs, Policy::RoundRobin, Policy::Priority}) {
+    for (Policy policy : {Policy::Fcfs, Policy::RoundRobin, Policy::Priority, Policy::Fair}) {
         std::vector<Job> jobs;
         for (int pid = 1; pid <= 100; ++pid) jobs.push_back(make_job(pid, pid % 7, 1 + pid % 5));
         const auto result = simulate(jobs, {policy, 2, 10}, 8);
@@ -77,6 +77,46 @@ TEST(Simulation, UrgentArrivalPreemptsAtTheNextSlice) {
 TEST(Simulation, JobsAreNotStartedBeforeTheyArrive) {
     const auto result = simulate({make_job(1, 0, 5, 40), make_job(2, 0, 5)}, {}, 2);
     EXPECT_GE(result.jobs[0].start_time, 40);
+}
+
+TEST(Simulation, PerCoreQueuesFinishEveryJob) {
+    for (Policy policy : {Policy::Fcfs, Policy::RoundRobin, Policy::Priority, Policy::Fair}) {
+        std::vector<Job> jobs;
+        for (int pid = 1; pid <= 100; ++pid) {
+            jobs.push_back(make_job(pid, pid % 7, 1 + pid % 5));
+            if (pid % 3 == 0) jobs.back().io_every = jobs.back().io_wait = 1;
+        }
+        SchedulerConfig config{policy, 2, 10, QueueMode::PerCore};
+        EXPECT_EQ(simulate(jobs, config, 8).jobs.size(), jobs.size());
+    }
+}
+
+TEST(Simulation, IdleWorkerSteals) {
+    // Jobs are dealt out alternately, so worker 0 gets both long ones.
+    const std::vector<Job> jobs = {make_job(1, 0, 60), make_job(2, 0, 1), make_job(3, 0, 60)};
+    const auto result = simulate(jobs, {Policy::Fcfs, 10, 0, QueueMode::PerCore}, 2);
+    EXPECT_GE(result.steals, 1u);
+}
+
+TEST(Simulation, LoneJobStaysOnItsCore) {
+    const auto result = simulate({make_job(1, 0, 60)}, {Policy::Fair, 2, 0, QueueMode::PerCore}, 4);
+    ASSERT_EQ(result.slices.size(), 30u);
+    // The first slice may be stolen, since every worker is woken from idle.
+    EXPECT_LE(result.steals, 1u);
+}
+
+TEST(Simulation, BlockedJobGivesUpTheCpu) {
+    Job io_bound = make_job(1, 0, 20);
+    io_bound.io_every = 10;
+    io_bound.io_wait = 50;
+    const auto result = simulate({io_bound, make_job(2, 0, 30)}, {Policy::Fcfs, 10, 0}, 1);
+
+    // One request: none is made after the last of the CPU work.
+    ASSERT_EQ(result.io_waits.size(), 1u);
+    EXPECT_GE(result.jobs[0].io_time, 50);
+    EXPECT_GE(result.jobs[0].waiting(), -1e-6);
+    // The other job started during the wait, even though FCFS never preempts.
+    EXPECT_LT(result.jobs[1].start_time, result.io_waits[0].end);
 }
 
 TEST(Simulation, HandlesNoJobs) {

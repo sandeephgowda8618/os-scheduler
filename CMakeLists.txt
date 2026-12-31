@@ -13,6 +13,10 @@ option(BUILD_TESTING "Build the unit tests (needs GoogleTest)" ON)
 find_package(Threads REQUIRED)
 
 add_library(scheduler_core
+  src/executor.cpp
+  src/io_device.cpp
+  src/process_executor.cpp
+  src/run_queue.cpp
   src/scheduler.cpp
   src/simulation.cpp
   src/worker.cpp
@@ -21,9 +25,12 @@ target_include_directories(scheduler_core PUBLIC src)
 target_link_libraries(scheduler_core PUBLIC Threads::Threads)
 target_compile_options(scheduler_core PRIVATE -Wall -Wextra -Wpedantic)
 
-add_executable(scheduler src/main.cpp)
+add_executable(scheduler src/main.cpp src/report.cpp)
 target_link_libraries(scheduler PRIVATE scheduler_core)
 target_compile_options(scheduler PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(bench_queues bench/bench_queues.cpp)
+target_link_libraries(bench_queues PRIVATE scheduler_core)
 
 if(BUILD_TESTING)
   enable_testing()
@@ -39,7 +46,7 @@ if(BUILD_TESTING)
     FetchContent_MakeAvailable(googletest)
   endif()
 
-  foreach(test test_queue test_simulation test_workload)
+  foreach(test test_process test_queue test_simulation test_workload)
     add_executable(${test} tests/${test}.cpp)
     target_link_libraries(${test} PRIVATE scheduler_core GTest::gtest_main)
     add_test(NAME ${test} COMMAND ${test})
