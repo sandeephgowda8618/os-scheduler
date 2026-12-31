@@ -1,0 +1,5 @@
+# priority,command
+0,i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done
+4,i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done
+4,awk 'BEGIN { for (i = 0; i < 8000000; i++) s += i }'
+2,for n in 1 2 3; do echo "step $n"; sleep 0.03; done

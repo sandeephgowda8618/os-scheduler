@@ -102,6 +102,64 @@ TEST_F(QueueTest, AgingPreventsStarvation) {
     }
 }
 
+TEST_F(QueueTest, FairSharesCpuByWeight) {
+    auto s = make(Policy::Fair);
+    s.submit(make_job(1, 0, 1000000));
+    s.submit(make_job(2, 3, 1000000));
+    double cpu[3] = {};
+    for (int i = 0; i < 3000; ++i) {
+        Job job = *s.get_next();
+        s.charge(job, 10);
+        cpu[job.pid] = job.cpu_time;
+        s.requeue(job);
+    }
+    EXPECT_NEAR(cpu[1] / cpu[2], 1.25 * 1.25 * 1.25, 0.02);
+}
+
+TEST_F(QueueTest, FairDoesNotLetNewOrWokenJobsMonopolize) {
+    auto s = make(Policy::Fair);
+    s.submit(make_job(1, 0, 1000000));
+    s.submit(make_job(2, 0, 1000000));
+    Job sleeper = *s.get_next();
+    for (int i = 0; i < 100; ++i) {
+        Job job = *s.get_next();
+        s.charge(job, 10);
+        s.requeue(job);
+    }
+    s.submit(make_job(3, 0, 1000000));
+    s.wake(sleeper);
+
+    int runs[4] = {};
+    for (int i = 0; i < 30; ++i) {
+        Job job = *s.get_next();
+        if (i == 0) EXPECT_EQ(job.pid, sleeper.pid);  // Woken jobs respond first.
+        s.charge(job, 10);
+        ++runs[job.pid];
+        s.requeue(job);
+    }
+    for (int pid = 1; pid <= 3; ++pid) EXPECT_NEAR(runs[pid], 10, 2) << "pid " << pid;
+}
+
+TEST_F(QueueTest, PerCoreWorkersUseTheirOwnQueueThenSteal) {
+    Scheduler s({Policy::Fcfs, 10, 0, QueueMode::PerCore}, [this] { return now; }, 2);
+    for (int pid = 1; pid <= 4; ++pid) s.submit(make_job(pid, 0));  // 1, 3 | 2, 4
+    EXPECT_EQ(s.get_next(1)->pid, 2);
+    EXPECT_EQ(s.get_next(1)->pid, 4);
+    EXPECT_EQ(s.steals(), 0u);
+    EXPECT_EQ(s.get_next(1)->pid, 1);
+    EXPECT_EQ(s.steals(), 1u);
+    EXPECT_EQ(s.get_next(0)->pid, 3);
+}
+
+TEST_F(QueueTest, TimeSliceEndsAtTheNextIoRequest) {
+    auto s = make(Policy::Fcfs);
+    Job job = make_job(1, 0, 100);
+    job.io_every = 7;
+    job.io_wait = 5;
+    s.submit(job);
+    EXPECT_EQ(s.time_slice(*s.get_next()), 7);
+}
+
 TEST_F(QueueTest, GetNextWaitsForRunningJobsBeforeReportingDone) {
     auto s = make(Policy::RoundRobin);
     s.submit(make_job(1, 0));
@@ -112,7 +170,7 @@ TEST_F(QueueTest, GetNextWaitsForRunningJobsBeforeReportingDone) {
     auto other_worker = std::async(std::launch::async, [&s] { return s.get_next(); });
     EXPECT_EQ(other_worker.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
 
-    s.requeue(running);
+    s.wake(running);
     const auto job = other_worker.get();
     ASSERT_TRUE(job.has_value());
     EXPECT_EQ(job->pid, 1);

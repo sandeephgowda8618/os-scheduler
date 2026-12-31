@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 Metrics compute_metrics(const std::vector<Job>& jobs, int workers) {
     Metrics m;
@@ -35,7 +36,8 @@ Metrics compute_metrics(const std::vector<Job>& jobs, int workers) {
     return m;
 }
 
-SimulationResult simulate(std::vector<Job> jobs, const SchedulerConfig& config, int workers) {
+SimulationResult run_jobs(std::vector<Job> jobs, const SchedulerConfig& config, int workers,
+                          Executor& executor) {
     // Reject bad input before any thread starts.
     std::set<int> pids;
     for (const auto& job : jobs) {
@@ -52,8 +54,9 @@ SimulationResult simulate(std::vector<Job> jobs, const SchedulerConfig& config, 
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - epoch).count();
     };
 
-    Scheduler scheduler(config, clock);
-    WorkerPool pool(workers, scheduler, clock);
+    Scheduler scheduler(config, clock, workers);
+    IoDevice io(scheduler, clock);
+    WorkerPool pool(workers, scheduler, executor, io, clock);
 
     // This thread plays the outside world, submitting jobs as they arrive.
     for (const auto& job : jobs) {
@@ -66,10 +69,17 @@ SimulationResult simulate(std::vector<Job> jobs, const SchedulerConfig& config, 
     SimulationResult result;
     result.jobs = pool.finished_jobs();
     result.slices = pool.slices();
+    result.io_waits = io.stop();
+    result.steals = scheduler.steals();
     std::sort(result.jobs.begin(), result.jobs.end(),
               [](const Job& a, const Job& b) { return a.pid < b.pid; });
     std::sort(result.slices.begin(), result.slices.end(),
               [](const Slice& a, const Slice& b) { return a.start < b.start; });
     result.metrics = compute_metrics(result.jobs, workers);
     return result;
+}
+
+SimulationResult simulate(std::vector<Job> jobs, const SchedulerConfig& config, int workers) {
+    SimulatedExecutor executor;
+    return run_jobs(std::move(jobs), config, workers, executor);
 }

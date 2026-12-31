@@ -1,4 +1,3 @@
-#include <cstdio>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -6,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "process_executor.h"
+#include "report.h"
 #include "simulation.h"
 #include "workload.h"
 
@@ -13,30 +14,42 @@ namespace {
 
 const char* const kUsage =
     "Usage: scheduler [options]\n"
-    "  --jobs FILE      CSV of pid,priority,burst[,arrival] in ms; '-' reads stdin\n"
-    "                   (default: a built-in demo workload)\n"
-    "  --policy NAME    fcfs, rr or priority (default: priority)\n"
+    "  --jobs FILE      CSV of pid,priority,burst[,arrival[,io_every,io_wait]]\n"
+    "                   in ms; '-' reads stdin (default: a built-in demo)\n"
+    "  --commands FILE  run real programs instead, from lines of priority,command\n"
+    "  --policy NAME    fcfs, rr, priority or fair (default: priority)\n"
     "  --workers N      number of worker threads, 1-256 (default: 4)\n"
-    "  --quantum MS     time slice for rr and priority (default: 10)\n"
-    "  --aging MS       waiting time per priority boost; 0 = off (default: 50)\n"
+    "  --queues MODE    shared, or percore with work stealing (default: shared)\n"
+    "  --quantum MS     time slice, except for fcfs (default: 10)\n"
+    "  --aging MS       priority policy: waiting time per boost; 0 = off (default: 50)\n"
     "  --trace          also print every time slice\n"
     "  --csv            print only the summary metrics, as CSV\n"
+    "  --json           print the full trace as JSON, for the timeline viewer\n"
     "  --help           show this message\n";
 
 struct Options {
     SchedulerConfig config;
     int workers = 4;
     std::string jobs_file;
+    std::string commands_file;
     bool trace = false;
     bool csv = false;
+    bool json = false;
     bool help = false;
 };
 
 Policy parse_policy(const std::string& name) {
-    for (Policy policy : {Policy::Fcfs, Policy::RoundRobin, Policy::Priority}) {
+    for (Policy policy : {Policy::Fcfs, Policy::RoundRobin, Policy::Priority, Policy::Fair}) {
         if (name == to_string(policy)) return policy;
     }
     throw std::invalid_argument("unknown policy '" + name + "'");
+}
+
+QueueMode parse_queues(const std::string& name) {
+    for (QueueMode mode : {QueueMode::Shared, QueueMode::PerCore}) {
+        if (name == to_string(mode)) return mode;
+    }
+    throw std::invalid_argument("unknown queue mode '" + name + "'");
 }
 
 Options parse_options(int argc, char** argv) {
@@ -49,70 +62,48 @@ Options parse_options(int argc, char** argv) {
             return args[++i];
         };
         if (arg == "--jobs") options.jobs_file = value();
+        else if (arg == "--commands") options.commands_file = value();
+        else if (arg == "--queues") options.config.queues = parse_queues(value());
         else if (arg == "--policy") options.config.policy = parse_policy(value());
         else if (arg == "--workers") options.workers = parse_int(value());
         else if (arg == "--quantum") options.config.quantum = parse_int(value());
         else if (arg == "--aging") options.config.aging_interval = parse_int(value());
         else if (arg == "--trace") options.trace = true;
         else if (arg == "--csv") options.csv = true;
+        else if (arg == "--json") options.json = true;
         else if (arg == "--help" || arg == "-h") options.help = true;
         else throw std::invalid_argument("unknown option '" + arg + "'");
     }
     if (options.workers < 1 || options.workers > 256) {
         throw std::invalid_argument("--workers must be between 1 and 256");
     }
+    if (!options.jobs_file.empty() && !options.commands_file.empty()) {
+        throw std::invalid_argument("--jobs and --commands cannot be combined");
+    }
+    if (options.csv + options.json + options.trace > 1) {
+        throw std::invalid_argument("choose only one of --trace, --csv and --json");
+    }
     return options;
 }
 
-std::vector<Job> load_jobs(const std::string& path) {
-    if (path.empty()) return demo_jobs();
-    if (path == "-") return read_jobs(std::cin);
+std::vector<Job> load(const std::string& path, std::vector<Job> (*read)(std::istream&)) {
+    if (path == "-") return read(std::cin);
     std::ifstream file(path);
     if (!file) throw std::runtime_error("cannot open '" + path + "'");
-    return read_jobs(file);
+    return read(file);
 }
 
-void print_csv(const Options& options, const SimulationResult& result) {
-    const Metrics& m = result.metrics;
-    std::printf("policy,workers,jobs,makespan_ms,throughput_jobs_per_s,utilization,"
-                "avg_waiting_ms,avg_turnaround_ms,avg_response_ms\n");
-    std::printf("%s,%d,%zu,%.2f,%.2f,%.4f,%.2f,%.2f,%.2f\n",
-                to_string(options.config.policy).c_str(), options.workers, result.jobs.size(),
-                m.makespan, m.throughput, m.utilization, m.avg_waiting, m.avg_turnaround,
-                m.avg_response);
+std::vector<Job> load_jobs(const Options& options) {
+    if (!options.commands_file.empty()) return load(options.commands_file, read_commands);
+    if (!options.jobs_file.empty()) return load(options.jobs_file, read_jobs);
+    return demo_jobs();
 }
 
-void print_report(const Options& options, const SimulationResult& result) {
-    std::printf("Policy: %s   Workers: %d", to_string(options.config.policy).c_str(), options.workers);
-    if (options.config.policy != Policy::Fcfs) std::printf("   Quantum: %d ms", options.config.quantum);
-    if (options.config.policy == Policy::Priority) {
-        if (options.config.aging_interval > 0) std::printf("   Aging: %d ms", options.config.aging_interval);
-        else std::printf("   Aging: off");
-    }
-    std::printf("\n\n");
-
-    if (options.trace) {
-        std::printf("%10s %10s %7s %6s\n", "start", "end", "worker", "pid");
-        for (const auto& s : result.slices) {
-            std::printf("%10.1f %10.1f %7d %6d\n", s.start, s.end, s.worker, s.pid);
-        }
-        std::printf("\n");
-    }
-
-    std::printf("%6s %9s %7s %8s %7s %10s %10s %12s\n", "pid", "priority", "burst", "arrival",
-                "slices", "response", "waiting", "turnaround");
-    for (const auto& job : result.jobs) {
-        std::printf("%6d %9d %7d %8d %7d %10.1f %10.1f %12.1f\n", job.pid, job.priority, job.burst,
-                    job.arrival, job.slices, job.response(), job.waiting(), job.turnaround());
-    }
-
-    const Metrics& m = result.metrics;
-    std::printf("\nMakespan:        %.1f ms\n", m.makespan);
-    std::printf("Throughput:      %.1f jobs/s\n", m.throughput);
-    std::printf("Utilization:     %.1f%%\n", m.utilization * 100);
-    std::printf("Avg response:    %.1f ms\n", m.avg_response);
-    std::printf("Avg waiting:     %.1f ms\n", m.avg_waiting);
-    std::printf("Avg turnaround:  %.1f ms\n", m.avg_turnaround);
+SimulationResult run(const Options& options, const std::vector<Job>& jobs) {
+    if (options.commands_file.empty()) return simulate(jobs, options.config, options.workers);
+    ProcessExecutor::handle_interrupts();
+    ProcessExecutor executor(jobs, options.csv || options.json);
+    return run_jobs(jobs, options.config, options.workers, executor);
 }
 
 }  // namespace
@@ -124,12 +115,17 @@ int main(int argc, char** argv) {
             std::cout << kUsage;
             return 0;
         }
-        const std::vector<Job> jobs = load_jobs(options.jobs_file);
+        const std::vector<Job> jobs = load_jobs(options);
         if (jobs.empty()) throw std::invalid_argument("no jobs to run");
 
-        const SimulationResult result = simulate(jobs, options.config, options.workers);
-        if (options.csv) print_csv(options, result);
-        else print_report(options, result);
+        const SimulationResult result = run(options, jobs);
+        if (ProcessExecutor::interrupted()) {
+            std::cerr << "scheduler: interrupted; all programs were stopped\n";
+            return 130;
+        }
+        if (options.csv) print_csv(options.config, options.workers, result);
+        else if (options.json) print_json(options.config, options.workers, result);
+        else print_report(options.config, options.workers, result, options.trace);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "scheduler: " << error.what() << "\nTry --help for usage.\n";

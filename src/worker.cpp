@@ -1,11 +1,11 @@
 #include "worker.h"
 
-#include <chrono>
 #include <stdexcept>
 #include <utility>
 
-WorkerPool::WorkerPool(int count, Scheduler& scheduler, Scheduler::Clock clock)
-    : scheduler_(scheduler), clock_(std::move(clock)) {
+WorkerPool::WorkerPool(int count, Scheduler& scheduler, Executor& executor, IoDevice& io,
+                       Scheduler::Clock clock)
+    : scheduler_(scheduler), executor_(executor), io_(io), clock_(std::move(clock)) {
     if (count <= 0) throw std::invalid_argument("worker count must be positive");
     outputs_.resize(static_cast<std::size_t>(count));
     threads_.reserve(outputs_.size());
@@ -33,28 +33,31 @@ void WorkerPool::join() {
 void WorkerPool::run(int id) {
     Output& output = outputs_[static_cast<std::size_t>(id)];
 
-    while (auto next = scheduler_.get_next()) {
+    while (auto next = scheduler_.get_next(id)) {
         Job job = std::move(*next);
-        const int slice = scheduler_.time_slice(job);
+        job.last_worker = id;
 
         const double start = clock_();
         if (job.slices == 0) job.start_time = start;
-        // Sleeping stands in for executing the job, so the number of simulated
-        // cores is not limited by the number of real ones.
-        std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+        const Outcome outcome = executor_.run(job, scheduler_.time_slice(job));
         const double end = clock_();
 
-        job.remaining -= slice;
-        job.cpu_time += end - start;
+        scheduler_.charge(job, end - start);
         ++job.slices;
         output.slices.push_back({id, job.pid, start, end});
 
-        if (job.remaining > 0) {
-            scheduler_.requeue(std::move(job));
-        } else {
-            job.finish_time = end;
-            output.finished.push_back(std::move(job));
-            scheduler_.finish();
+        switch (outcome) {
+            case Outcome::Expired:
+                scheduler_.requeue(std::move(job), id);
+                break;
+            case Outcome::Blocked:
+                io_.block(std::move(job));
+                break;
+            case Outcome::Finished:
+                job.finish_time = end;
+                output.finished.push_back(std::move(job));
+                scheduler_.finish();
+                break;
         }
     }
 }

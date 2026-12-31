@@ -1,18 +1,9 @@
 #include "scheduler.h"
 
 #include <algorithm>
-#include <cmath>
 #include <stdexcept>
+#include <string>
 #include <utility>
-
-std::string to_string(Policy policy) {
-    switch (policy) {
-        case Policy::Fcfs: return "fcfs";
-        case Policy::RoundRobin: return "rr";
-        case Policy::Priority: return "priority";
-    }
-    return "unknown";
-}
 
 void validate(const Job& job) {
     const std::string name = "job " + std::to_string(job.pid) + ": ";
@@ -20,95 +11,123 @@ void validate(const Job& job) {
     if (job.priority < 0) throw std::invalid_argument(name + "priority must not be negative");
     if (job.burst <= 0) throw std::invalid_argument(name + "burst must be positive");
     if (job.arrival < 0) throw std::invalid_argument(name + "arrival must not be negative");
+    if (job.io_every < 0 || job.io_wait < 0) {
+        throw std::invalid_argument(name + "I/O times must not be negative");
+    }
+    if ((job.io_every == 0) != (job.io_wait == 0)) {
+        throw std::invalid_argument(name + "io_every and io_wait must be set together");
+    }
 }
 
-Scheduler::Scheduler(SchedulerConfig config, Clock clock)
+Scheduler::Scheduler(SchedulerConfig config, Clock clock, int workers)
     : config_(config), clock_(std::move(clock)) {
     if (config_.quantum <= 0) throw std::invalid_argument("quantum must be positive");
     if (config_.aging_interval < 0) throw std::invalid_argument("aging interval must not be negative");
+    if (workers <= 0) throw std::invalid_argument("worker count must be positive");
+    const int count = config_.queues == QueueMode::PerCore ? workers : 1;
+    for (int i = 0; i < count; ++i) queues_.push_back(std::make_unique<RunQueue>(config_));
 }
 
 void Scheduler::submit(Job job) {
     validate(job);
+    job.remaining = job.burst;
+    job.until_io = job.io_every;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(idle_mutex_);
         if (closed_) throw std::logic_error("submit() called on a closed scheduler");
-        job.remaining = job.burst;
-        job.submit_time = clock_();
-        push_locked(std::move(job));
         ++unfinished_;
+        job.last_worker = next_queue_;
+        next_queue_ = (next_queue_ + 1) % static_cast<int>(queues_.size());
     }
-    changed_.notify_one();
+    job.submit_time = clock_();
+    const int worker = job.last_worker;
+    push(std::move(job), RunQueue::Reason::New, worker);
 }
 
-std::optional<Job> Scheduler::get_next() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    // An empty queue is not enough to stop: a job running on another worker
-    // may still be requeued.
-    changed_.wait(lock, [this] {
-        return !ready_.empty() || (closed_ && unfinished_ == 0);
-    });
-    if (ready_.empty()) return std::nullopt;
+std::optional<Job> Scheduler::get_next(int worker) {
+    while (true) {
+        if (auto job = take(worker)) return job;
 
-    const auto chosen = ready_.begin() + static_cast<std::ptrdiff_t>(pick_locked());
-    Job job = std::move(chosen->job);
-    ready_.erase(chosen);
-    return job;
+        std::unique_lock<std::mutex> lock(idle_mutex_);
+        // No ready jobs is not enough to stop: a job that is running or blocked
+        // on I/O may still come back.
+        const auto done = [this] { return closed_ && unfinished_ == 0; };
+        ++sleepers_;
+        idle_.wait(lock, [&] { return has_ready() || done(); });
+        --sleepers_;
+        if (done()) return std::nullopt;
+        // Another worker may take the job first, in which case we loop.
+    }
 }
 
-void Scheduler::requeue(Job job) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        push_locked(std::move(job));
-    }
-    changed_.notify_one();
+void Scheduler::charge(Job& job, double elapsed) const {
+    job.cpu_time += elapsed;
+    if (config_.policy == Policy::Fair) job.vruntime += elapsed / fair_weight(job.priority);
+}
+
+void Scheduler::requeue(Job job, int worker) {
+    push(std::move(job), RunQueue::Reason::Expired, worker);
+}
+
+void Scheduler::wake(Job job) {
+    const int worker = job.last_worker;
+    push(std::move(job), RunQueue::Reason::Woken, worker);
 }
 
 void Scheduler::finish() {
-    bool all_done;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        --unfinished_;
-        all_done = closed_ && unfinished_ == 0;
+    if (--unfinished_ == 0) {
+        std::lock_guard<std::mutex> lock(idle_mutex_);
+        idle_.notify_all();
     }
-    if (all_done) changed_.notify_all();
 }
 
 void Scheduler::close() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        closed_ = true;
-    }
-    changed_.notify_all();
+    std::lock_guard<std::mutex> lock(idle_mutex_);
+    closed_ = true;
+    idle_.notify_all();
 }
 
 int Scheduler::time_slice(const Job& job) const {
-    if (config_.policy == Policy::Fcfs) return job.remaining;
-    return std::min(config_.quantum, job.remaining);
+    int slice = job.remaining;
+    if (config_.policy != Policy::Fcfs) slice = std::min(slice, config_.quantum);
+    if (job.io_every > 0) slice = std::min(slice, job.until_io);
+    return slice;
 }
 
-void Scheduler::push_locked(Job job) {
-    ready_.push_back({std::move(job), clock_(), next_sequence_++});
-}
-
-// ready_ is always in sequence order, so FIFO policies take the front. Aging
-// changes priorities while jobs wait, which would invalidate a heap, so
-// priority scheduling scans the queue instead.
-std::size_t Scheduler::pick_locked() const {
-    if (config_.policy != Policy::Priority) return 0;
-
-    const double now = clock_();
-    std::size_t best = 0;
-    for (std::size_t i = 1; i < ready_.size(); ++i) {
-        if (effective_priority(ready_[i], now) < effective_priority(ready_[best], now)) best = i;
+// A worker going to sleep raises sleepers_ and then checks the queues. A push
+// fills a queue and then checks sleepers_. These are sequentially consistent
+// atomics, so at least one side sees the other and no wakeup is lost. The common
+// case, with nobody asleep, touches no shared lock.
+void Scheduler::push(Job job, RunQueue::Reason reason, int worker) {
+    const std::size_t ready = queue_for(worker).push(std::move(job), reason, clock_());
+    // The worker requeueing a job is about to ask for another. If this is the only
+    // one, waking an idle worker would just move the job to a different core.
+    if (reason == RunQueue::Reason::Expired && ready == 1) return;
+    if (sleepers_ > 0) {
+        std::lock_guard<std::mutex> lock(idle_mutex_);
+        idle_.notify_one();
     }
-    return best;
 }
 
-double Scheduler::effective_priority(const Entry& entry, double now) const {
-    if (config_.aging_interval == 0) return entry.job.priority;
-    const double boost = std::floor((now - entry.enqueued_at) / config_.aging_interval);
-    // Clamping at 0 lets a starved job tie with the top priority, where FIFO
-    // order guarantees that it runs before anything that arrives later.
-    return std::max(0.0, entry.job.priority - boost);
+std::optional<Job> Scheduler::take(int worker) {
+    RunQueue& own = queue_for(worker);
+    if (own.size() > 0) {
+        if (auto job = own.pop(clock_())) return job;
+    }
+    for (std::size_t offset = 1; offset < queues_.size(); ++offset) {
+        RunQueue& victim = queue_for(worker + static_cast<int>(offset));
+        if (victim.size() == 0) continue;
+        // Never hold two queue locks at once, so stealing cannot deadlock.
+        if (auto job = victim.pop_for_migration(clock_())) {
+            own.adopt(*job);
+            ++steals_;
+            return job;
+        }
+    }
+    return std::nullopt;
+}
+
+bool Scheduler::has_ready() const {
+    return std::any_of(queues_.begin(), queues_.end(),
+                       [](const auto& queue) { return queue->size() > 0; });
 }

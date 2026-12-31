@@ -2,6 +2,7 @@
 """Add jobs to a CSV job file that `scheduler --jobs FILE` can run.
 
   submit_job.py jobs.csv add --priority 2 --burst 50 --arrival 10
+  submit_job.py jobs.csv add --priority 0 --burst 40 --io-every 5 --io-wait 30
   submit_job.py jobs.csv random --count 20 --seed 1
 """
 import argparse
@@ -9,7 +10,7 @@ import csv
 import random
 from pathlib import Path
 
-FIELDS = ["pid", "priority", "burst", "arrival"]
+FIELDS = ["pid", "priority", "burst", "arrival", "io_every", "io_wait"]
 
 
 def at_least(minimum):
@@ -34,7 +35,7 @@ def next_pid(path):
 
 
 def append_jobs(path, jobs):
-    """Append (priority, burst, arrival) tuples, assigning pids in order."""
+    """Append tuples of every field but the pid, assigning pids in order."""
     pid = next_pid(path)
     text = path.read_text() if path.exists() else ""
     with path.open("a", newline="") as file:
@@ -59,6 +60,8 @@ def main():
     add.add_argument("--priority", type=at_least(0), required=True, help="0 is the highest")
     add.add_argument("--burst", type=at_least(1), required=True, help="CPU time in ms")
     add.add_argument("--arrival", type=at_least(0), default=0, help="ms after the start")
+    add.add_argument("--io-every", type=at_least(1), default=0, help="CPU ms between I/O requests")
+    add.add_argument("--io-wait", type=at_least(1), default=0, help="ms each request blocks for")
 
     rand = commands.add_parser("random", help="add randomly generated jobs")
     rand.add_argument("--count", type=at_least(1), default=20)
@@ -69,7 +72,9 @@ def main():
 
     args = parser.parse_args()
     if args.command == "add":
-        jobs = [(args.priority, args.burst, args.arrival)]
+        if bool(args.io_every) != bool(args.io_wait):
+            parser.error("--io-every and --io-wait must be used together")
+        jobs = [(args.priority, args.burst, args.arrival, args.io_every, args.io_wait)]
     else:
         rng = random.Random(args.seed)
         jobs = [
@@ -77,6 +82,8 @@ def main():
                 rng.randint(0, args.max_priority),
                 rng.randint(1, args.max_burst),
                 rng.randint(0, args.max_arrival),
+                0,
+                0,
             )
             for _ in range(args.count)
         ]
