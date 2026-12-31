@@ -6,6 +6,7 @@ WORKDIR /app
 COPY CMakeLists.txt ./
 COPY src src
 COPY tests tests
+COPY bench bench
 RUN cmake -S . -B build && cmake --build build -j && ctest --test-dir build --output-on-failure
 
 FROM debian:bookworm-slim

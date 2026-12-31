@@ -19,15 +19,20 @@ Job parse_job(const std::string& line) {
     std::istringstream stream(line);
     std::string field;
     while (std::getline(stream, field, ',')) fields.push_back(parse_int(trim(field)));
-    if (fields.size() < 3 || fields.size() > 4 || line.back() == ',') {
-        throw std::invalid_argument("expected pid,priority,burst[,arrival]");
+    const bool complete = fields.size() == 3 || fields.size() == 4 || fields.size() == 6;
+    if (!complete || line.back() == ',') {
+        throw std::invalid_argument("expected pid,priority,burst[,arrival[,io_every,io_wait]]");
     }
 
     Job job;
     job.pid = fields[0];
     job.priority = fields[1];
     job.burst = fields[2];
-    if (fields.size() == 4) job.arrival = fields[3];
+    if (fields.size() > 3) job.arrival = fields[3];
+    if (fields.size() > 4) {
+        job.io_every = fields[4];
+        job.io_wait = fields[5];
+    }
     validate(job);
     return job;
 }
@@ -52,6 +57,30 @@ std::vector<Job> read_jobs(std::istream& in) {
         if (line.empty() || line[0] == '#' || line.rfind("pid", 0) == 0) continue;
         try {
             jobs.push_back(parse_job(line));
+        } catch (const std::invalid_argument& error) {
+            throw std::invalid_argument("line " + std::to_string(number) + ": " + error.what());
+        }
+    }
+    return jobs;
+}
+
+std::vector<Job> read_commands(std::istream& in) {
+    std::vector<Job> jobs;
+    std::string line;
+    for (int number = 1; std::getline(in, line); ++number) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#') continue;
+        try {
+            const auto comma = line.find(',');
+            if (comma == std::string::npos) throw std::invalid_argument("expected priority,command");
+            Job job;
+            job.pid = static_cast<int>(jobs.size()) + 1;
+            job.priority = parse_int(trim(line.substr(0, comma)));
+            job.burst = kUnknownBurst;
+            job.command = trim(line.substr(comma + 1));
+            if (job.command.empty()) throw std::invalid_argument("the command is empty");
+            validate(job);
+            jobs.push_back(job);
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("line " + std::to_string(number) + ": " + error.what());
         }
