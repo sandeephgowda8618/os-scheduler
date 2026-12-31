@@ -16,6 +16,7 @@ COLUMNS = {
     "avg_response_ms": "response",
     "avg_waiting_ms": "waiting",
     "avg_turnaround_ms": "turnaround",
+    "steals": "steals",
 }
 
 
@@ -26,17 +27,19 @@ def main():
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 2, 4, 8])
     parser.add_argument("--quantum", type=int, default=10)
     parser.add_argument("--aging", type=int, default=50)
+    parser.add_argument("--queues", choices=["shared", "percore"], default="shared")
     args = parser.parse_args()
 
     if not args.binary.exists():
         sys.exit(f"{args.binary} not found; build the project first or pass --binary")
 
     print("".join(f"{title:>12}" for title in COLUMNS.values()))
-    for policy in ("fcfs", "rr", "priority"):
+    for policy in ("fcfs", "rr", "priority", "fair"):
         for workers in args.workers:
             command = [
                 str(args.binary), "--csv", "--policy", policy, "--workers", str(workers),
                 "--quantum", str(args.quantum), "--aging", str(args.aging),
+                "--queues", args.queues,
             ]
             if args.jobs:
                 command += ["--jobs", args.jobs]

@@ -1,0 +1,7 @@
+# Two long batch jobs against three interactive jobs that keep waiting for I/O.
+pid,priority,burst,arrival,io_every,io_wait
+1,2,250,0,0,0
+2,2,250,0,0,0
+3,2,40,10,5,30
+4,2,40,20,5,30
+5,2,40,30,5,30

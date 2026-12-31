@@ -25,9 +25,31 @@ TEST(Workload, ParsesJobsAndSkipsHeaderCommentsAndBlanks) {
 }
 
 TEST(Workload, RejectsMalformedLines) {
-    for (const char* bad : {"1,2", "1,2,3,4,5", "1,2,3,", "1,x,3", "1,2,3ms", "1,,3",
+    for (const char* bad : {"1,2", "1,2,3,4,5", "1,2,3,4,5,0", "1,2,3,4,5,6,7", "1,2,3,", "1,x,3", "1,2,3ms", "1,,3",
                             "1,2,99999999999", "1,2,0", "1,-1,5"}) {
         EXPECT_THROW(parse(bad), std::invalid_argument) << bad;
+    }
+}
+
+TEST(Workload, ParsesIo) {
+    const auto jobs = parse("1,2,30,0,5,20\n");
+    ASSERT_EQ(jobs.size(), 1u);
+    EXPECT_EQ(jobs[0].io_every, 5);
+    EXPECT_EQ(jobs[0].io_wait, 20);
+}
+
+TEST(Workload, ParsesCommands) {
+    std::istringstream in("# note\n2, echo a,b\n\n0,true\n");
+    const auto jobs = read_commands(in);
+    ASSERT_EQ(jobs.size(), 2u);
+    EXPECT_EQ(jobs[0].pid, 1);
+    EXPECT_EQ(jobs[0].priority, 2);
+    EXPECT_EQ(jobs[0].command, "echo a,b");
+    EXPECT_EQ(jobs[1].pid, 2);
+
+    for (const char* bad : {"true", "x,true", "1,", "-1,true"}) {
+        std::istringstream stream(bad);
+        EXPECT_THROW(read_commands(stream), std::invalid_argument) << bad;
     }
 }
 

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-latest, flags: "" }
+          - { name: macOS, os: macos-latest, flags: "" }
+          - { name: ThreadSanitizer, os: ubuntu-latest, flags: "-fsanitize=thread" }
+          - { name: AddressSanitizer, os: ubuntu-latest, flags: "-fsanitize=address,undefined -fno-sanitize-recover=all" }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+      - run: cmake --build build -j 4
+      - run: ctest --test-dir build --output-on-failure
+
+  docker:
+    name: Docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t os-scheduler .
+      - run: docker run --rm os-scheduler --policy fair
